@@ -255,10 +255,10 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 		for (; isspace(*cmd); ++cmd) {}
 
 		if (strcmp(cmd, "") == 0) {
-			sway_log(SWAY_INFO, "Ignoring empty command.");
+			sway_log(SWAY_DEBUG, "Ignoring empty command.");
 			continue;
 		}
-		sway_log(SWAY_INFO, "Handling command '%s'", cmd);
+		sway_log(SWAY_DEBUG, "Handling command '%s'", cmd);
 		//TODO better handling of argv
 		int argc;
 		char **argv = split_args(cmd, &argc);

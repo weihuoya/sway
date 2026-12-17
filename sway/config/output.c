@@ -664,6 +664,7 @@ static bool finalize_output_config(struct output_config *oc, struct sway_output 
 		sway_log(SWAY_DEBUG, "Set %s scale_filter to %s", oc->name,
 			sway_output_scale_filter_to_string(output->scale_filter));
 		wlr_damage_ring_add_whole(&output->scene_output->damage_ring);
+		wlr_output_schedule_frame(wlr_output);
 	}
 
 	// Find position for it

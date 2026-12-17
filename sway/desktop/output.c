@@ -158,6 +158,11 @@ static void send_frame_done_iterator(struct wlr_scene_buffer *buffer,
 		return;
 	}
 
+	if (output->max_render_time == 0) {
+		wlr_scene_surface_send_frame_done(scene_surface, &data->when);
+		return;
+	}
+
 	struct wlr_scene_node *current = &buffer->node;
 	while (true) {
 		struct sway_view *view = scene_descriptor_try_get(current,
@@ -215,12 +220,6 @@ void output_configure_scene(struct sway_output *output,
 		return;
 	}
 
-	struct sway_container *con =
-		scene_descriptor_try_get(node, SWAY_SCENE_DESC_CONTAINER);
-	if (con) {
-		opacity = con->alpha;
-	}
-
 	if (node->type == WLR_SCENE_NODE_BUFFER) {
 		struct wlr_scene_buffer *buffer = wlr_scene_buffer_from_node(node);
 		struct wlr_scene_surface *surface = wlr_scene_surface_try_from_buffer(buffer);
@@ -240,8 +239,17 @@ void output_configure_scene(struct sway_output *output,
 			buffer->filter_mode = get_scale_filter(output, buffer);
 		}
 
-		wlr_scene_buffer_set_opacity(buffer, opacity);
+		if (buffer->opacity != opacity) {
+			wlr_scene_buffer_set_opacity(buffer, opacity);
+		}
 	} else if (node->type == WLR_SCENE_NODE_TREE) {
+		// Container descriptors are only assigned to scene tree nodes.
+		struct sway_container *con =
+			scene_descriptor_try_get(node, SWAY_SCENE_DESC_CONTAINER);
+		if (con) {
+			opacity = con->alpha;
+		}
+
 		struct wlr_scene_tree *tree = wlr_scene_tree_from_node(node);
 		struct wlr_scene_node *node;
 		wl_list_for_each(node, &tree->children, link) {
@@ -251,6 +259,10 @@ void output_configure_scene(struct sway_output *output,
 }
 
 static bool output_can_tear(struct sway_output *output) {
+	if (!output->allow_tearing) {
+		return false;
+	}
+
 	struct sway_workspace *workspace = output->current.active_workspace;
 	if (!workspace) {
 		return false;
@@ -261,7 +273,7 @@ static bool output_can_tear(struct sway_output *output) {
 		fullscreen_con = workspace->current.fullscreen;
 	}
 	if (fullscreen_con && fullscreen_con->view) {
-		return (output->allow_tearing && view_can_tear(fullscreen_con->view));
+		return view_can_tear(fullscreen_con->view);
 	}
 
 	return false;
@@ -275,16 +287,18 @@ static int output_repaint_timer_handler(void *data) {
 		return 0;
 	}
 
+	// Scene changes (including opacity/filter updates) damage the output
+	// before a repaint is needed; skip the full scene walk when idle.
+	struct wlr_scene_output *scene_output = output->scene_output;
+	if (!wlr_scene_output_needs_frame(scene_output)) {
+		return 0;
+	}
+
 	output_configure_scene(output, &root->root_scene->tree.node, 1.0f);
 
 	struct wlr_scene_output_state_options opts = {
 		.color_transform = output->color_transform,
 	};
-
-	struct wlr_scene_output *scene_output = output->scene_output;
-	if (!wlr_scene_output_needs_frame(scene_output)) {
-		return 0;
-	}
 
 	struct wlr_output_state pending;
 	wlr_output_state_init(&pending);

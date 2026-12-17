@@ -567,7 +567,7 @@ void ipc_client_disconnect(struct ipc_client *client) {
 
 	shutdown(client->fd, SHUT_RDWR);
 
-	sway_log(SWAY_INFO, "IPC Client %d disconnected", client->fd);
+	sway_log(SWAY_DEBUG, "IPC Client %d disconnected", client->fd);
 	wl_event_source_remove(client->event_source);
 	if (client->writable_event_source) {
 		wl_event_source_remove(client->writable_event_source);
