@@ -603,7 +603,7 @@ static struct wlr_color_transform *color_profile_from_device(struct wlr_output *
 		}
 		struct wlr_color_transform *resolved_tf = transfer_function ?
 			wlr_color_transform_ref(transfer_function) :
-			wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_GAMMA22);
+			wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_SRGB);
 		if (resolved_tf == NULL) {
 			wlr_color_transform_unref(matrix_transform);
 			return NULL;
@@ -664,6 +664,7 @@ static bool finalize_output_config(struct output_config *oc, struct sway_output 
 		sway_log(SWAY_DEBUG, "Set %s scale_filter to %s", oc->name,
 			sway_output_scale_filter_to_string(output->scale_filter));
 		wlr_damage_ring_add_whole(&output->scene_output->damage_ring);
+		wlr_output_schedule_frame(wlr_output);
 	}
 
 	// Find position for it

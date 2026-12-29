@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <time.h>
 #include <wayland-server-core.h>
@@ -158,6 +159,11 @@ static void send_frame_done_iterator(struct wlr_scene_buffer *buffer,
 		return;
 	}
 
+	if (output->max_render_time == 0) {
+		wlr_scene_surface_send_frame_done(scene_surface, &data->when);
+		return;
+	}
+
 	struct wlr_scene_node *current = &buffer->node;
 	while (true) {
 		struct sway_view *view = scene_descriptor_try_get(current,
@@ -215,12 +221,6 @@ void output_configure_scene(struct sway_output *output,
 		return;
 	}
 
-	struct sway_container *con =
-		scene_descriptor_try_get(node, SWAY_SCENE_DESC_CONTAINER);
-	if (con) {
-		opacity = con->alpha;
-	}
-
 	if (node->type == WLR_SCENE_NODE_BUFFER) {
 		struct wlr_scene_buffer *buffer = wlr_scene_buffer_from_node(node);
 		struct wlr_scene_surface *surface = wlr_scene_surface_try_from_buffer(buffer);
@@ -240,8 +240,17 @@ void output_configure_scene(struct sway_output *output,
 			buffer->filter_mode = get_scale_filter(output, buffer);
 		}
 
-		wlr_scene_buffer_set_opacity(buffer, opacity);
+		if (buffer->opacity != opacity) {
+			wlr_scene_buffer_set_opacity(buffer, opacity);
+		}
 	} else if (node->type == WLR_SCENE_NODE_TREE) {
+		// Container descriptors are only assigned to scene tree nodes.
+		struct sway_container *con =
+			scene_descriptor_try_get(node, SWAY_SCENE_DESC_CONTAINER);
+		if (con) {
+			opacity = con->alpha;
+		}
+
 		struct wlr_scene_tree *tree = wlr_scene_tree_from_node(node);
 		struct wlr_scene_node *node;
 		wl_list_for_each(node, &tree->children, link) {
@@ -250,7 +259,80 @@ void output_configure_scene(struct sway_output *output,
 	}
 }
 
+static bool output_tearing_test_fill(struct sway_output *output,
+		const struct wlr_output_state *state,
+		struct sway_output_tearing_test *test) {
+	struct wlr_output *wlr_output = output->wlr_output;
+	if (state->buffer == NULL || state->color_transform != NULL ||
+			state->image_description != NULL) {
+		return false;
+	}
+	struct wlr_output_cursor *cursor = wlr_output->hardware_cursor;
+	if (cursor != NULL && cursor->enabled && cursor->visible) {
+		return false;
+	}
+	const uint32_t allowed_committed = WLR_OUTPUT_STATE_BUFFER |
+		WLR_OUTPUT_STATE_DAMAGE | WLR_OUTPUT_STATE_WAIT_TIMELINE |
+		WLR_OUTPUT_STATE_SIGNAL_TIMELINE |
+		WLR_OUTPUT_STATE_COLOR_REPRESENTATION;
+	if (state->committed & ~allowed_committed) {
+		return false;
+	}
+	struct wlr_dmabuf_attributes dmabuf;
+	if (!wlr_buffer_get_dmabuf(state->buffer, &dmabuf)) {
+		return false;
+	}
+	*test = (struct sway_output_tearing_test){
+		.valid = true,
+		.buffer_format = dmabuf.format,
+		.buffer_modifier = dmabuf.modifier,
+		.buffer_width = state->buffer->width,
+		.buffer_height = state->buffer->height,
+		.buffer_num_planes = dmabuf.n_planes,
+		.src_box = state->buffer_src_box,
+		.dst_box = state->buffer_dst_box,
+		.buffer_transform = state->buffer_transform,
+		.color_encoding = state->color_encoding,
+		.color_range = state->color_range,
+		.output_width = wlr_output->width,
+		.output_height = wlr_output->height,
+		.output_transform = wlr_output->transform,
+		.output_scale = wlr_output->scale,
+		.output_render_format = wlr_output->render_format,
+	};
+	for (size_t i = 0; i < test->buffer_num_planes && i < (size_t)WLR_DMABUF_MAX_PLANES; i++) {
+		test->buffer_stride[i] = dmabuf.stride[i];
+		test->buffer_offset[i] = dmabuf.offset[i];
+	}
+	return true;
+}
+
+static bool output_tearing_test_equal(const struct sway_output_tearing_test *a,
+		const struct sway_output_tearing_test *b) {
+	return a->buffer_format == b->buffer_format &&
+		a->buffer_modifier == b->buffer_modifier &&
+		a->buffer_width == b->buffer_width &&
+		a->buffer_height == b->buffer_height &&
+		a->buffer_num_planes == b->buffer_num_planes &&
+		memcmp(a->buffer_stride, b->buffer_stride, sizeof(a->buffer_stride)) == 0 &&
+		memcmp(a->buffer_offset, b->buffer_offset, sizeof(a->buffer_offset)) == 0 &&
+		wlr_fbox_equal(&a->src_box, &b->src_box) &&
+		wlr_box_equal(&a->dst_box, &b->dst_box) &&
+		a->buffer_transform == b->buffer_transform &&
+		a->color_encoding == b->color_encoding &&
+		a->color_range == b->color_range &&
+		a->output_width == b->output_width &&
+		a->output_height == b->output_height &&
+		a->output_transform == b->output_transform &&
+		a->output_scale == b->output_scale &&
+		a->output_render_format == b->output_render_format;
+}
+
 static bool output_can_tear(struct sway_output *output) {
+	if (!output->allow_tearing) {
+		return false;
+	}
+
 	struct sway_workspace *workspace = output->current.active_workspace;
 	if (!workspace) {
 		return false;
@@ -261,7 +343,7 @@ static bool output_can_tear(struct sway_output *output) {
 		fullscreen_con = workspace->current.fullscreen;
 	}
 	if (fullscreen_con && fullscreen_con->view) {
-		return (output->allow_tearing && view_can_tear(fullscreen_con->view));
+		return view_can_tear(fullscreen_con->view);
 	}
 
 	return false;
@@ -275,16 +357,18 @@ static int output_repaint_timer_handler(void *data) {
 		return 0;
 	}
 
+	// Scene changes (including opacity/filter updates) damage the output
+	// before a repaint is needed; skip the full scene walk when idle.
+	struct wlr_scene_output *scene_output = output->scene_output;
+	if (!wlr_scene_output_needs_frame(scene_output)) {
+		return 0;
+	}
+
 	output_configure_scene(output, &root->root_scene->tree.node, 1.0f);
 
 	struct wlr_scene_output_state_options opts = {
 		.color_transform = output->color_transform,
 	};
-
-	struct wlr_scene_output *scene_output = output->scene_output;
-	if (!wlr_scene_output_needs_frame(scene_output)) {
-		return 0;
-	}
 
 	struct wlr_output_state pending;
 	wlr_output_state_init(&pending);
@@ -296,17 +380,64 @@ static int output_repaint_timer_handler(void *data) {
 	if (output_can_tear(output)) {
 		pending.tearing_page_flip = true;
 
-		if (!wlr_output_test_state(output->wlr_output, &pending)) {
+		struct sway_output_tearing_test test = {0};
+		bool test_valid = output_tearing_test_fill(output, &pending, &test);
+		bool test_ok;
+		if (test_valid && output->tearing_test.valid &&
+				output_tearing_test_equal(&output->tearing_test, &test)) {
+			test_ok = true;
+		} else {
+			test_ok = wlr_output_test_state(output->wlr_output, &pending);
+			if (test_ok && test_valid) {
+				output->tearing_test = test;
+			} else {
+				output->tearing_test.valid = false;
+			}
+		}
+		if (!test_ok) {
 			sway_log(SWAY_DEBUG, "Output test failed on '%s', retrying without tearing page-flip",
 				output->wlr_output->name);
 			pending.tearing_page_flip = false;
 		}
 	}
 
-	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
-		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
+	bool committed = wlr_output_commit_state(output->wlr_output, &pending);
+	if (!committed && pending.tearing_page_flip) {
+		pending.tearing_page_flip = false;
+		committed = wlr_output_commit_state(output->wlr_output, &pending);
 	}
+	bool tearing_committed = committed && pending.tearing_page_flip;
 	wlr_output_state_finish(&pending);
+
+	if (!tearing_committed) {
+		output->tearing_test.valid = false;
+	}
+	if (!committed) {
+		wlr_scene_output_invalidate_direct_scanout(output->scene_output);
+	}
+
+	if (committed) {
+		output->commit_retry_count = 0;
+		return 0;
+	}
+
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	int64_t now_ms = now.tv_sec * 1000LL + now.tv_nsec / 1000000L;
+	if (output->commit_retry_count == 0 ||
+			now_ms - output->last_commit_error_ms >= 1000) {
+		sway_log(SWAY_ERROR, "Page-flip failed on output %s",
+			output->wlr_output->name);
+		output->last_commit_error_ms = now_ms;
+	}
+
+	int delay_ms = 100;
+	if (output->commit_retry_count < 5) {
+		delay_ms = 1 << (output->commit_retry_count + 1);
+		output->commit_retry_count++;
+	}
+	output->wlr_output->frame_pending = true;
+	wl_event_source_timer_update(output->repaint_timer, delay_ms);
 	return 0;
 }
 
@@ -316,6 +447,9 @@ static void handle_frame(struct wl_listener *listener, void *user_data) {
 	if (!output->enabled || !output->wlr_output->enabled) {
 		return;
 	}
+
+	// A frame event supersedes any pending retry timer.
+	wl_event_source_timer_update(output->repaint_timer, 0);
 
 	// Compute predicted milliseconds until the next refresh. It's used for
 	// delaying both output rendering and surface frame callbacks.
@@ -372,6 +506,18 @@ static void handle_frame(struct wl_listener *listener, void *user_data) {
 	data.msec_until_refresh = msec_until_refresh;
 	data.output = output;
 	wlr_scene_output_for_each_buffer(output->scene_output, send_frame_done_iterator, &data);
+}
+
+static void handle_commit(struct wl_listener *listener, void *data) {
+	struct sway_output *output =
+		wl_container_of(listener, output, commit);
+	const struct wlr_output_event_commit *event = data;
+
+	// wlr_backend_commit() bypasses output_repaint_timer_handler(), and non-tearing
+	// commits cannot share the cached tearing test result.
+	if (!event->state->tearing_page_flip) {
+		output->tearing_test.valid = false;
+	}
 }
 
 void update_output_manager_config(struct sway_server *server) {
@@ -435,6 +581,7 @@ static void begin_destroy(struct sway_output *output) {
 	wl_list_remove(&output->present.link);
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->request_state.link);
+	wl_list_remove(&output->commit.link);
 
 	// Remove the scene_output first to ensure that the scene does not emit
 	// events for this output.
@@ -589,6 +736,8 @@ void handle_new_output(struct wl_listener *listener, void *data) {
 	output->frame.notify = handle_frame;
 	wl_signal_add(&wlr_output->events.request_state, &output->request_state);
 	output->request_state.notify = handle_request_state;
+	wl_signal_add(&wlr_output->events.commit, &output->commit);
+	output->commit.notify = handle_commit;
 
 	output->repaint_timer = wl_event_loop_add_timer(server->wl_event_loop,
 		output_repaint_timer_handler, output);

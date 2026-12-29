@@ -1,5 +1,6 @@
 #ifndef _SWAY_OUTPUT_H
 #define _SWAY_OUTPUT_H
+#include <stdint.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -16,6 +17,25 @@ struct sway_container;
 struct sway_output_state {
 	list_t *workspaces;
 	struct sway_workspace *active_workspace;
+};
+
+struct sway_output_tearing_test {
+	bool valid;
+	uint32_t buffer_format;
+	uint64_t buffer_modifier;
+	int buffer_width, buffer_height;
+	uint32_t buffer_num_planes;
+	uint32_t buffer_stride[WLR_DMABUF_MAX_PLANES];
+	uint32_t buffer_offset[WLR_DMABUF_MAX_PLANES];
+	struct wlr_fbox src_box;
+	struct wlr_box dst_box;
+	enum wl_output_transform buffer_transform;
+	enum wlr_color_encoding color_encoding;
+	enum wlr_color_range color_range;
+	int32_t output_width, output_height;
+	enum wl_output_transform output_transform;
+	float output_scale;
+	uint32_t output_render_format;
 };
 
 struct sway_output {
@@ -61,6 +81,7 @@ struct sway_output {
 	struct wl_listener present;
 	struct wl_listener frame;
 	struct wl_listener request_state;
+	struct wl_listener commit;
 
 	struct wlr_color_transform *color_transform;
 	struct wlr_ext_workspace_group_handle_v1 *ext_workspace_group;
@@ -69,6 +90,9 @@ struct sway_output {
 	uint32_t refresh_nsec;
 	int max_render_time; // In milliseconds
 	struct wl_event_source *repaint_timer;
+	int commit_retry_count;
+	int64_t last_commit_error_ms;
+	struct sway_output_tearing_test tearing_test;
 
 	bool allow_tearing;
 	bool hdr;
